@@ -96,6 +96,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/request": self.engine.submit_request,
             "/api/switch": self.engine.switch_route,
             "/api/delay": self.engine.set_delay,
+            "/api/scenario": self.engine.run_scenario,
             "/api/reset": lambda _payload: self.engine.reset(),
         }
         handler = routes.get(path)

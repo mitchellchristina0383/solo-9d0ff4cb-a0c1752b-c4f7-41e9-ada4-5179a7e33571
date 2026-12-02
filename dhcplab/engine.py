@@ -34,6 +34,14 @@ MAX_DELAY_MS = 10000
 MAX_EVENTS = 1200
 MAX_TXNS = 400
 
+# Human-readable names for how an address was selected from the shared book.
+SOURCE_TEXT = {
+    "pool": "共享池顺序分配",
+    "client-affinity": "客户端跨端原址沿用",
+    "requested": "按请求地址(option 50)分配",
+    "requested-client": "按请求地址沿用该客户端原址",
+}
+
 
 class ConfigError(ValueError):
     """Raised when the lab configuration is inconsistent."""
@@ -60,15 +68,263 @@ class ServerRuntime:
     initial_delay_ms: int
     scopes: dict[str, Scope] = field(default_factory=dict)
     transport: asyncio.DatagramTransport | None = None
-    lease_ips: dict[tuple[str, str], str] = field(default_factory=dict)
-    cursor: int = 0
     stats: dict[str, int] = field(
-        default_factory=lambda: {"received": 0, "offered": 0, "dropped": 0}
+        default_factory=lambda: {
+            "received": 0,
+            "offered": 0,
+            "dropped": 0,
+            "pool_full": 0,
+            "aborted": 0,
+        }
     )
 
     @property
     def endpoint(self) -> str:
         return f"{self.host}:{self.port}"
+
+
+@dataclass
+class LeaseRecord:
+    """One occupied address in a network's shared address book.
+
+    ``phase="hold"`` is a provisional reservation made when the upstream
+    received the DISCOVER (before the delayed OFFER is sent); ``phase="offered"``
+    means an OFFER carrying this address has actually been emitted.  Offered
+    addresses stay occupied until the lab is reset, even across upstream
+    switches, so the two upstreams of one network never hand the same address
+    to two different clients.
+    """
+
+    ip: str
+    cid_hex: str
+    client_id: str
+    mac: str
+    upstream_id: str
+    txn_id: str
+    xid: int
+    phase: str
+    hold_key: str | None = None
+    created_ms: int = 0
+    offered_ms: int | None = None
+
+
+@dataclass
+class Hold:
+    """A per-transaction provisional hold (keyed by transaction id)."""
+
+    key: str
+    ip: str
+    cid_hex: str
+    txn_id: str
+    upstream_id: str
+    kind: str  # "new" = fresh pool address; "reuse" = the client's own old address
+    source: str  # "pool" | "client-affinity" | "requested" | "requested-client"
+    created_ms: int = 0
+
+
+@dataclass
+class Reservation:
+    ip: str
+    hold_key: str
+    reused: bool
+    source: str
+    kind: str
+
+
+class AddressBook:
+    """Shared occupation record for one network, used by every upstream.
+
+    The pools themselves stay configured per upstream (and may overlap); this
+    book is the single source of truth for which addresses are currently
+    held/offered in the network.  It also remembers, per client identifier, the
+    addresses this round was given, so a request arriving at the other upstream
+    after a switch reuses the same address whenever that address belongs to the
+    answering pool.
+    """
+
+    def __init__(self, net_id: str):
+        self.net_id = net_id
+        # ip -> authoritative lease (at most one owner per address)
+        self.leases: dict[str, LeaseRecord] = {}
+        # hold key (transaction id) -> provisional hold
+        self.holds: dict[str, Hold] = {}
+        # cid_hex -> addresses ever offered to that client this round (oldest first)
+        self.client_addrs: dict[str, list[str]] = {}
+        # per-upstream round-robin cursors over that upstream's own pool
+        self.cursors: dict[str, int] = {}
+        self.stats: dict[str, int] = {
+            "reserved": 0,
+            "offered": 0,
+            "released": 0,
+            "pool_full": 0,
+        }
+
+    def reserve(
+        self,
+        *,
+        upstream_id: str,
+        pool: list[str],
+        cid_hex: str,
+        client_id: str,
+        mac: str,
+        txn_id: str,
+        xid: int,
+        requested_ip: str | None = None,
+        now_ms: int,
+    ) -> Reservation | None:
+        """Reserve an address for one DISCOVER.
+
+        Returns ``None`` when the answering pool has no address that can be
+        used (every candidate is occupied by the shared record).  The
+        reservation is installed immediately so concurrent requests contend
+        in arrival order.
+        """
+        if not pool:
+            self.stats["pool_full"] += 1
+            return None
+
+        chosen: str | None = None
+        kind = "new"
+        source = "pool"
+
+        # 1) An explicit DHCP Requested-IP option, if usable.
+        if requested_ip is not None and requested_ip in pool:
+            owner = self.leases.get(requested_ip)
+            if owner is None:
+                chosen = requested_ip
+                source = "requested"
+            elif owner.cid_hex == cid_hex:
+                chosen = requested_ip
+                kind = "reuse"
+                source = "requested-client"
+            # owned by another client -> fall through to normal allocation
+
+        # 2) Client affinity: an address this client already holds/offered
+        #    this round and that lies in the answering upstream's pool.
+        if chosen is None:
+            for ip in reversed(self.client_addrs.get(cid_hex, [])):
+                if ip in pool:
+                    chosen = ip
+                    kind = "reuse"
+                    source = "client-affinity"
+                    break
+        if chosen is None:
+            for ip, rec in self.leases.items():
+                if rec.cid_hex == cid_hex and ip in pool:
+                    chosen = ip
+                    kind = "reuse"
+                    source = "client-affinity"
+                    break
+
+        # 3) Fresh allocation from this upstream's pool, skipping every
+        #    address occupied in the shared book (holds and offered leases).
+        if chosen is None:
+            used = set(self.leases)
+            cursor = self.cursors.get(upstream_id, 0)
+            for offset in range(len(pool)):
+                candidate = pool[(cursor + offset) % len(pool)]
+                if candidate not in used:
+                    chosen = candidate
+                    self.cursors[upstream_id] = (cursor + offset + 1) % len(pool)
+                    break
+
+        if chosen is None:
+            self.stats["pool_full"] += 1
+            return None
+
+        existing = self.leases.get(chosen)
+        if existing is None:
+            self.leases[chosen] = LeaseRecord(
+                ip=chosen,
+                cid_hex=cid_hex,
+                client_id=client_id,
+                mac=mac,
+                upstream_id=upstream_id,
+                txn_id=txn_id,
+                xid=xid,
+                phase="hold",
+                hold_key=txn_id,
+                created_ms=now_ms,
+            )
+        else:
+            # Reusing an address already leased to the same client (an earlier
+            # OFFER this round, or a still-live hold of another request).
+            existing.hold_key = txn_id
+            if existing.client_id in ("", None):
+                existing.client_id = client_id
+            if not existing.mac:
+                existing.mac = mac
+
+        self.holds[txn_id] = Hold(
+            key=txn_id,
+            ip=chosen,
+            cid_hex=cid_hex,
+            txn_id=txn_id,
+            upstream_id=upstream_id,
+            kind=kind,
+            source=source,
+            created_ms=now_ms,
+        )
+        self.stats["reserved"] += 1
+        return Reservation(
+            ip=chosen, hold_key=txn_id, reused=(kind == "reuse"), source=source, kind=kind
+        )
+
+    def is_alive(self, hold_key: str) -> bool:
+        return hold_key in self.holds
+
+    def commit(self, hold_key: str, *, now_ms: int) -> LeaseRecord | None:
+        """Turn a provisional hold into a committed OFFER occupancy."""
+        hold = self.holds.pop(hold_key, None)
+        if hold is None:
+            return None
+        rec = self.leases.get(hold.ip)
+        if rec is not None:
+            rec.phase = "offered"
+            rec.hold_key = None
+            rec.upstream_id = hold.upstream_id
+            rec.txn_id = hold.txn_id
+            rec.offered_ms = now_ms
+            addrs = self.client_addrs.setdefault(hold.cid_hex, [])
+            if hold.ip not in addrs:
+                addrs.append(hold.ip)
+        self.stats["offered"] += 1
+        return rec
+
+    def release(self, hold_key: str) -> dict[str, Any]:
+        """Release a hold because the transaction died before the OFFER.
+
+        A freshly reserved address (``kind="new"``, still in ``hold`` phase)
+        is removed from the occupancy record and returned to the pool.  A
+        reuse of an address that was already OFFERed to this client in an
+        earlier round keeps that committed occupancy (OFFERed addresses
+        survive until reset); only the per-request hold is dropped.
+        """
+        hold = self.holds.pop(hold_key, None)
+        if hold is None:
+            return {"ip": None, "lease_removed": False, "kind": None}
+        lease_removed = False
+        rec = self.leases.get(hold.ip)
+        if (
+            hold.kind == "new"
+            and rec is not None
+            and rec.phase == "hold"
+            and rec.hold_key == hold_key
+        ):
+            self.leases.pop(hold.ip, None)
+            lease_removed = True
+        elif rec is not None and rec.hold_key == hold_key:
+            rec.hold_key = None
+        self.stats["released"] += 1
+        return {"ip": hold.ip, "lease_removed": lease_removed, "kind": hold.kind}
+
+    def reset(self) -> None:
+        self.leases.clear()
+        self.holds.clear()
+        self.client_addrs.clear()
+        self.cursors.clear()
+        for key in self.stats:
+            self.stats[key] = 0
 
 
 @dataclass
@@ -92,6 +348,7 @@ class NetworkRuntime:
             "timed_out": 0,
             "late_dropped": 0,
             "wrong_subnet": 0,
+            "no_address": 0,
         }
     )
 
@@ -222,6 +479,12 @@ class Engine:
         self._start_error: BaseException | None = None
 
         self._parse(config)
+
+        # One shared address book per network; every upstream serving that
+        # network reserves/commits through the same record.
+        self.books: dict[str, AddressBook] = {
+            net_id: AddressBook(net_id) for net_id in self.networks
+        }
 
     @property
     def raw_config(self) -> dict[str, Any]:
@@ -715,16 +978,84 @@ class Engine:
         net = self.networks[net_id]
         server.stats["received"] += 1
         cid = msg.client_identifier or msg.chaddr
+        key = (msg.xid, cid)
+        pending_id = self.pending.get((net_id, key))
+        txn = self.txns.get(pending_id) if pending_id else None
+
+        # Reserve an address in the network's SHARED book right away, so the
+        # contention order is fixed when DISCOVERs arrive (before the delayed
+        # OFFER timer).  Both upstreams of this network go through this book.
+        book = self.books[net_id]
+        txn_id = txn["id"] if txn is not None else f"ext-{msg.xid:08x}-{cid.hex()[:8]}"
+        requested_ip = msg.option_ip(dhcp.OPT_REQUESTED_IP)
+        reservation = book.reserve(
+            upstream_id=server.id,
+            pool=scope.pool,
+            cid_hex=cid.hex(),
+            client_id=txn["client_id"] if txn is not None else cid.decode("utf-8", "replace"),
+            mac=txn["mac"] if txn is not None else "",
+            txn_id=txn_id,
+            xid=msg.xid,
+            requested_ip=requested_ip,
+            now_ms=_now_ms(),
+        )
+
+        if reservation is None:
+            server.stats["pool_full"] += 1
+            occupied = ", ".join(
+                f"{ip}→{rec.client_id or rec.cid_hex[:8]}"
+                for ip, rec in sorted(book.leases.items())
+            ) or "（无）"
+            self._emit(
+                "server_pool_full",
+                "warn",
+                f"{server.label} 收到 {net.label} 的 DISCOVER（xid 0x{msg.xid:08x}），"
+                f"但本上游池 {scope.pool[0]}–{scope.pool[-1]} 已无可用地址；"
+                f"本网共享占址记录：{occupied}。该笔不发 OFFER，事务标记为池满未获配",
+                network=net,
+                txn=txn,
+                upstream=server,
+            )
+            if txn is not None and txn["state"] == "pending":
+                self._finalize_no_address(
+                    txn,
+                    net,
+                    server,
+                    f"{server.label} 的 {net.label} 地址池 {scope.pool[0]}–{scope.pool[-1]} "
+                    "在共享占址记录下已无空闲地址",
+                )
+            return
+
+        if txn is not None:
+            txn["hold_key"] = reservation.hold_key
+            txn["reserved_ip"] = reservation.ip
+            txn["alloc"] = {
+                "ip": reservation.ip,
+                "phase": "hold",
+                "source": reservation.source,
+                "reused": reservation.reused,
+                "upstream_id": server.id,
+                "upstream_label": server.label,
+            }
+
+        if reservation.reused:
+            hold_note = (
+                f"沿用该客户端本轮已占地址 {reservation.ip}"
+                f"（{SOURCE_TEXT.get(reservation.source, reservation.source)}）"
+            )
+        else:
+            hold_note = f"已在本网共享占址记录中暂留 {reservation.ip}"
         self._emit(
             "server_recv",
             "info",
             f"{server.label} 收到 {net.label} 的 DISCOVER（giaddr {msg.giaddr}），"
-            f"xid 0x{msg.xid:08x}，将在 {server.delay_ms}ms 后应答",
+            f"xid 0x{msg.xid:08x}，{hold_note}，将在 {server.delay_ms}ms 后发出 OFFER",
             network=net,
+            txn=txn,
             upstream=server,
         )
         epoch = self.epoch
-        self._schedule(
+        send_handle = self._schedule(
             server.delay_ms,
             self._on_server_send,
             server,
@@ -736,6 +1067,45 @@ class Engine:
             net_id,
             epoch,
             server.delay_ms,
+            reservation.hold_key,
+            reservation.ip,
+            reservation.source,
+            reservation.reused,
+        )
+        if txn is not None:
+            txn["_server_send_handle"] = send_handle
+
+    def _finalize_no_address(
+        self,
+        txn: dict[str, Any],
+        net: NetworkRuntime,
+        server: ServerRuntime,
+        reason: str,
+    ) -> None:
+        """Mark a transaction as failed because no address could be reserved."""
+        key = (txn["xid"], txn["cid_bytes"])
+        txn["state"] = "no_address"
+        txn["completed_ms"] = _now_ms()
+        txn["fail_reason"] = reason
+        txn["alloc"] = {
+            "ip": None,
+            "phase": "pool_full",
+            "source": None,
+            "reused": False,
+            "upstream_id": server.id,
+            "upstream_label": server.label,
+        }
+        self.pending.pop((net.id, key), None)
+        self._cancel(txn.get("_timeout_handle"))
+        net.stats["no_address"] += 1
+        self._emit(
+            "txn_no_address",
+            "warn",
+            f"{net.label} 事务 {txn['id']}（client {txn['client_id']}，"
+            f"xid {txn['xid_hex']}）争址失败：{reason}",
+            network=net,
+            txn=txn,
+            upstream=server,
         )
 
     def _on_server_send(
@@ -749,22 +1119,37 @@ class Engine:
         net_id: str,
         epoch: int,
         delay_ms: int,
+        hold_key: str,
+        reserved_ip: str,
+        source: str,
+        reused: bool,
     ) -> None:
         if epoch != self.epoch or server.transport is None:
             return
         net = self.networks[net_id]
         scope = server.scopes[net_id]
-        ip = self._allocate(server, net_id, cid)
-        if ip is None:
-            server.stats["dropped"] += 1
+        book = self.books[net_id]
+        # The transaction may have timed out (and released the hold) before the
+        # delayed OFFER timer fired.  In that case no OFFER is emitted and the
+        # provisional address is already back in the shared pool.
+        if not book.is_alive(hold_key):
+            server.stats["aborted"] += 1
             self._emit(
-                "server_drop",
+                "server_abort",
                 "warn",
-                f"{server.label} 的 {net.label} 作用域地址池已耗尽，未应答",
+                f"{server.label} 原定在 {delay_ms}ms 后为 xid 0x{xid:08x} 发出 OFFER"
+                f"（暂留地址 {reserved_ip}），但该请求已在 OFFER 前超时，暂留地址已腾回，"
+                "本次不再发送 OFFER",
                 network=net,
                 upstream=server,
             )
             return
+        rec = book.commit(hold_key, now_ms=_now_ms())
+        ip = rec.ip if rec is not None else reserved_ip
+        hold_txn_id = rec.txn_id if rec is not None else hold_key
+        txn = self.txns.get(hold_txn_id)
+        if txn is not None and txn.get("alloc") is not None:
+            txn["alloc"].update({"ip": ip, "phase": "offered", "source": source, "reused": reused})
         grant = dhcp.LeaseGrant(
             yiaddr=ip,
             subnet_mask=net.subnet_mask,
@@ -783,34 +1168,17 @@ class Engine:
         )
         server.transport.sendto(offer, relay_addr)
         server.stats["offered"] += 1
-        txn = None
-        key = (xid, cid)
-        pending_id = self.pending.get((net_id, key))
-        if pending_id:
-            txn = self.txns.get(pending_id)
+        reuse_note = "，沿用客户端本轮原址" if reused else "，共享池新分配"
         self._emit(
             "server_offer",
             "ok",
-            f"{server.label} 为 {net.label} 提供 {ip}"
-            f"（server-id {server.server_ip}，延迟 {delay_ms}ms 后发出）",
+            f"{server.label} 为 {net.label} 提供 {ip}{reuse_note}"
+            f"（server-id {server.server_ip}，延迟 {delay_ms}ms 后发出；"
+            "OFFER 已发出，该地址在重置前由本网两上游共用占址记录保留）",
             network=net,
             txn=txn,
             upstream=server,
         )
-
-    def _allocate(self, server: ServerRuntime, net_id: str, cid: bytes) -> str | None:
-        key = (net_id, cid.hex())
-        if key in server.lease_ips:
-            return server.lease_ips[key]
-        pool = server.scopes[net_id].pool
-        used = set(server.lease_ips.values())
-        for offset in range(len(pool)):
-            candidate = pool[(server.cursor + offset) % len(pool)]
-            if candidate not in used:
-                server.cursor = (server.cursor + offset + 1) % len(pool)
-                server.lease_ips[key] = candidate
-                return candidate
-        return None
 
     # ---------------------------------------------------------- relay reply
     def on_relay_offer(self, net: NetworkRuntime, data: bytes, msg: dhcp.DHCPMessage, addr: tuple) -> None:
@@ -953,6 +1321,41 @@ class Engine:
         txn["completed_ms"] = _now_ms()
         self.pending.pop((net.id, key), None)
         net.stats["timed_out"] += 1
+
+        # The request died before (or around) the delayed OFFER.  Cancel the
+        # upstream's pending send and return any provisional address hold to
+        # the network-wide shared book so a later request can use it.
+        hold_key = txn.get("hold_key")
+        if hold_key:
+            self._cancel(txn.get("_server_send_handle"))
+            released = self.books[net.id].release(hold_key)
+            txn["hold_key"] = None
+            if released.get("ip"):
+                txn["released_ip"] = released["ip"]
+                if txn.get("alloc") is not None:
+                    txn["alloc"]["phase"] = "released"
+                if released.get("lease_removed"):
+                    self._emit(
+                        "addr_release",
+                        "warn",
+                        f"{net.label} 事务 {txn['id']} 超过 {txn['timeout_ms']}ms 未收到 OFFER，"
+                        f"发出 OFFER 前的暂留地址 {released['ip']} 已腾回本网共享地址池，"
+                        "可立即分配给后续请求",
+                        network=net,
+                        txn=txn,
+                        upstream=self.upstreams[txn["upstream_id"]],
+                    )
+                else:
+                    self._emit(
+                        "addr_release",
+                        "info",
+                        f"{net.label} 事务 {txn['id']} 超时：本笔暂留已取消；"
+                        f"地址 {released['ip']} 是该客户端此前已获 OFFER 的原址，按规则保留到重置",
+                        network=net,
+                        txn=txn,
+                        upstream=self.upstreams[txn["upstream_id"]],
+                    )
+
         self._emit(
             "timeout",
             "warn",
@@ -1065,14 +1468,23 @@ class Engine:
             net.upstream_id = net.initial_upstream_id
             for key in net.stats:
                 net.stats[key] = 0
+        for book in self.books.values():
+            book.reset()
         for server in self.upstreams.values():
-            server.lease_ips.clear()
-            server.cursor = 0
             server.delay_ms = server.initial_delay_ms
             for key in server.stats:
                 server.stats[key] = 0
-        self._emit("reset", "info", "演练状态已重置：事务、事件、租约、路由与延迟均恢复初始值")
+        self._emit("reset", "info", "演练状态已重置：事务、事件、共享占址记录、路由与延迟均恢复初始值")
         return {"ok": True}
+
+    def run_scenario(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Run a guided end-to-end demo scenario (driven from the web panel)."""
+        from .scenarios import run_scenario
+
+        if not isinstance(payload, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        name = str(payload.get("name") or "all")
+        return run_scenario(self, name)
 
     # -------------------------------------------------------------- snapshot
     async def _snapshot(self) -> dict[str, Any]:
@@ -1110,6 +1522,10 @@ class Engine:
                 "timeout_ms": txn["timeout_ms"],
                 "latency_ms": txn["latency_ms"],
                 "offer": txn["offer"],
+                "alloc": txn.get("alloc"),
+                "fail_reason": txn.get("fail_reason"),
+                "reserved_ip": txn.get("reserved_ip"),
+                "released_ip": txn.get("released_ip"),
                 "late_discards": txn["late_discards"],
             }
             txns_out.append(out)
@@ -1160,11 +1576,14 @@ class Engine:
                 }
             )
 
+        books_out = [self._book_view(net) for net in self.networks.values()]
+
         events_out = list(reversed(self.events[-200:]))
         return {
             "now_ms": now,
             "networks": nets_out,
             "upstreams": servers_out,
+            "address_books": books_out,
             "transactions": txns_out,
             "events": events_out,
             "defaults": {
@@ -1176,6 +1595,81 @@ class Engine:
             },
             "pending": len(self.pending),
             "epoch": self.epoch,
+        }
+
+    def _book_view(self, net: NetworkRuntime) -> dict[str, Any]:
+        """Serialize the shared address book plus per-upstream pool layout."""
+        book = self.books[net.id]
+        pool_sets: dict[str, set[str]] = {}
+        pools_out: list[dict[str, Any]] = []
+        for server in self.upstreams.values():
+            scope = server.scopes.get(net.id)
+            if scope is None:
+                continue
+            pool_sets[server.id] = set(scope.pool)
+            addresses = []
+            for ip in scope.pool:
+                rec = book.leases.get(ip)
+                addresses.append(
+                    {
+                        "ip": ip,
+                        "occupied": rec is not None,
+                        "phase": rec.phase if rec else "free",
+                        "owner_client": rec.client_id if rec else None,
+                        "owner_cid": rec.cid_hex if rec else None,
+                        "owner_txn": rec.txn_id if rec else None,
+                        "owner_upstream_id": rec.upstream_id if rec else None,
+                        "owner_upstream_label": self.upstreams[rec.upstream_id].label
+                        if rec is not None and rec.upstream_id in self.upstreams
+                        else None,
+                    }
+                )
+            pools_out.append(
+                {
+                    "upstream_id": server.id,
+                    "label": server.label,
+                    "server_ip": server.server_ip,
+                    "pool": list(scope.pool),
+                    "addresses": addresses,
+                    "free": sum(1 for a in addresses if not a["occupied"]),
+                    "total": len(addresses),
+                }
+            )
+        intersection: list[str] = []
+        if pool_sets:
+            intersection = sorted(set.intersection(*pool_sets.values()))  # type: ignore[arg-type]
+            shared_set = set(intersection)
+            for pool in pools_out:
+                for addr in pool["addresses"]:
+                    addr["shared"] = addr["ip"] in shared_set
+
+        leases_out = [
+            {
+                "ip": rec.ip,
+                "phase": rec.phase,
+                "client_id": rec.client_id,
+                "cid_hex": rec.cid_hex,
+                "mac": rec.mac,
+                "upstream_id": rec.upstream_id,
+                "upstream_label": self.upstreams[rec.upstream_id].label
+                if rec.upstream_id in self.upstreams
+                else rec.upstream_id,
+                "txn": rec.txn_id,
+                "xid_hex": f"0x{rec.xid:08x}",
+                "created_ms": rec.created_ms,
+                "offered_ms": rec.offered_ms,
+                "shared": rec.ip in intersection,
+            }
+            for rec in sorted(book.leases.values(), key=lambda r: int(ipaddress.IPv4Address(r.ip)))
+        ]
+        return {
+            "id": net.id,
+            "label": net.label,
+            "subnet": net.subnet,
+            "intersection": intersection,
+            "pools": pools_out,
+            "leases": leases_out,
+            "stats": dict(book.stats),
         }
 
 

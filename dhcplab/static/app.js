@@ -7,6 +7,7 @@ const state = {
   delayDrafts: new Map(),
   routedFor: null, // network id -> signature of last rendered selects
   lastMsg: null,
+  scenarioRunning: false,
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -63,6 +64,7 @@ function render(data) {
   renderDelays(data);
   renderTopology(data);
   renderRoutes(data);
+  renderPools(data);
   renderTransactions(data);
   renderReceived(data);
   renderEvents(data);
@@ -237,12 +239,111 @@ function renderRoutes(data) {
   });
 }
 
+// ---- shared address pools / occupancy book -----------------------------
+function renderPools(data) {
+  const box = $("#pools-panel");
+  if (!box) return;
+  box.innerHTML = data.address_books
+    .map((b) => {
+      const poolCards = b.pools
+        .map(
+          (p) => `
+        <div class="pool-card" data-up="${esc(p.upstream_id)}">
+          <div class="pool-head">
+            <b>${esc(p.label)} <span class="muted">server-id ${esc(p.server_ip)}</span></b>
+            <span class="muted">池 ${esc(p.pool[0])}–${esc(p.pool[p.pool.length - 1])} · 空闲 ${p.free}/${p.total}</span>
+          </div>
+          <div class="addr-cells">
+            ${p.addresses
+              .map((a) => {
+                const cls = [
+                  "addr-cell",
+                  a.occupied ? (a.phase === "hold" ? "hold" : "offered") : "free",
+                  a.shared ? "shared" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
+                const tip = a.occupied
+                  ? `${a.ip}：${a.phase === "hold" ? "暂留中" : "已发出 OFFER"} → ${a.owner_client}（${a.owner_txn}，${a.owner_upstream_label || ""}）`
+                  : `${a.ip}：空闲${a.shared ? "（A/B 交集地址）" : ""}`;
+                return `
+                <span class="${cls}" title="${esc(tip)}">
+                  <span class="ip">${esc(a.ip)}</span>
+                  <span class="owner">${a.occupied ? esc(a.owner_client) : "空闲"}${a.shared ? '<i class="shared-mark">∩</i>' : ""}</span>
+                </span>`;
+              })
+              .join("")}
+          </div>
+        </div>`
+        )
+        .join("");
+      const leaseRows = b.leases
+        .map(
+          (l) => `
+          <tr>
+            <td class="xid">${esc(l.ip)} ${l.shared ? '<span class="pill pinned">交集</span>' : ""}</td>
+            <td><span class="pill ${l.phase === "hold" ? "pending" : "ok"}">${l.phase === "hold" ? "暂留中" : "已发 OFFER"}</span></td>
+            <td>${esc(l.client_id)}<br><span class="muted">${esc(l.mac || "")} · ${esc(l.xid_hex)}</span></td>
+            <td>${esc(l.upstream_label)} <span class="muted">${esc(l.txn)}</span></td>
+          </tr>`
+        )
+        .join("");
+      return `
+      <div class="book-card">
+        <div class="book-head">
+          <h3>${esc(b.label)} <span class="muted">${esc(b.subnet)} · giaddr 见路由表</span></h3>
+          <div class="intersection">
+            两上游池交集：
+            ${
+              b.intersection.length
+                ? b.intersection.map((ip) => `<span class="pill pinned">${esc(ip)}</span>`).join(" ")
+                : '<span class="muted">无交集</span>'
+            }
+          </div>
+        </div>
+        <div class="pool-cards">${poolCards}</div>
+        <div class="book-table-scroll">
+          <table class="book-table">
+            <thead><tr><th>地址</th><th>阶段</th><th>客户端</th><th>占址来源</th></tr></thead>
+            <tbody>
+              ${leaseRows || '<tr><td colspan="4" class="muted">暂无占址 —— DISCOVER 到达任一上游后立即出现“暂留”，OFFER 发出后转为“已发 OFFER”并保留到重置。</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+        <div class="book-stats">
+          <span>暂留/分配计数 <b>${b.stats.reserved}</b></span>
+          <span>已提交 OFFER <b>${b.stats.offered}</b></span>
+          <span>超时腾回 <b>${b.stats.released}</b></span>
+          <span>池满拒绝 <b>${b.stats.pool_full}</b></span>
+        </div>
+      </div>`;
+    })
+    .join("");
+}
+
 // ---- transactions -----------------------------------------------------
 const STATE_TEXT = {
   pending: "进行中",
   offered: "已应答",
   timeout: "已超时",
+  no_address: "池满未获配",
 };
+
+function allocTag(t) {
+  const a = t.alloc;
+  if (!a || !a.ip) return "";
+  if (a.phase === "hold") {
+    const why = a.reused ? "沿用原址" : "暂留";
+    return `<span class="alloc-tag hold">${why} ${esc(a.ip)}</span>`;
+  }
+  if (a.phase === "offered" && a.reused) {
+    return `<span class="alloc-tag reuse">跨端沿用 ${esc(a.ip)}</span>`;
+  }
+  if (a.source === "requested" || a.source === "requested-client") {
+    return `<span class="alloc-tag req">option50 ${esc(a.ip)}</span>`;
+  }
+  return "";
+}
 
 function renderTransactions(data) {
   const body = $("#txn-body");
@@ -254,12 +355,21 @@ function renderTransactions(data) {
     if (offer) {
       result = `
         <span class="pill ${offer.subnet_ok ? "ok" : "warn"}">${esc(offer.yiaddr)}</span>
-        <span class="muted">@${esc(offer.upstream_label)} ${offer.latency_ms}ms</span>`;
+        <span class="muted">@${esc(offer.upstream_label)} ${offer.latency_ms}ms</span>
+        ${allocTag(t)}`;
       if (!offer.subnet_ok) result += ` <span class="pill late">非本网</span>`;
+    } else if (t.state === "no_address") {
+      result = `
+        <span class="pill full" title="${esc(t.fail_reason || "地址池耗尽")}">池满未获配</span>
+        <span class="muted" title="${esc(t.fail_reason || "")}">${esc(t.fail_reason || "")}</span>`;
     } else if (t.state === "timeout") {
       result = `<span class="pill timeout">超时无应答</span>`;
+      if (t.released_ip) {
+        result += `<span class="alloc-tag released">暂留 ${esc(t.released_ip)} 已腾回</span>`;
+      }
     } else {
-      result = `<span class="pill pending">等待应答</span>`;
+      const hold = t.alloc && t.alloc.ip ? allocTag(t) : "";
+      result = `<span class="pill pending">等待应答</span>${hold}`;
     }
     if (t.sent_to.pinned) {
       pin = `<span class="pin-note">仍由 ${esc(t.sent_to.label)} 应答（当前路由 ${esc(t.route_now.label)}）</span>`;
@@ -276,13 +386,13 @@ function renderTransactions(data) {
           <span class="muted">${esc(t.sent_to.endpoint)}</span>
           ${pin}
         </td>
-        <td>${result}</td>
+        <td class="result-cell">${result}</td>
         <td class="num">${t.late_discards ? `<span class="pill late">${t.late_discards}</span>` : "—"}</td>
         <td class="num">${t.state === "pending" ? Math.max(0, t.remaining_ms) + " ms" : "—"}</td>
       </tr>`;
   });
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="7" class="muted">还没有请求。点“两网同号发送”开始。</td></tr>`;
+    body.innerHTML = `<tr><td colspan="7" class="muted">还没有请求。点“两网同号发送”，或运行上方“交集池三大实测场景”。</td></tr>`;
   } else {
     body.innerHTML = rows.join("");
   }
@@ -345,6 +455,8 @@ function formPayload() {
   };
   const xid = f.xid.value.trim();
   if (xid) payload.xid = xid;
+  const requested = f.requested_ip.value.trim();
+  if (requested) payload.requested_ip = requested;
   return payload;
 }
 
@@ -407,6 +519,67 @@ $("#reset-btn").addEventListener("click", async () => {
 $("#only-discard").addEventListener("change", (ev) => {
   state.onlyDiscard = ev.target.checked;
   if (state.data) renderEvents(state.data);
+});
+
+// ---- guided scenario panel ----------------------------------------------
+function renderScenarioReport(report) {
+  const box = $("#scenario-report");
+  const reports = report.name === "all" ? report.reports : [report];
+  box.innerHTML = reports
+    .map(
+      (rep) => `
+      <div class="scn-report ${rep.ok ? "pass" : "fail"}">
+        <div class="scn-report-head">
+          <b>${esc(rep.title)}</b>
+          <span class="pill ${rep.ok ? "ok" : "full"}">${rep.ok ? "✓ 全部检查通过" : "✗ 存在未通过检查"}</span>
+        </div>
+        <ol class="scn-steps">
+          ${rep.steps.map((s) => `<li>${esc(s)}</li>`).join("")}
+        </ol>
+        <ul class="scn-checks">
+          ${rep.checks
+            .map(
+              (c) => `
+            <li class="${c.ok ? "ok" : "bad"}">
+              <span class="ck">${c.ok ? "✓" : "✗"}</span>
+              <span class="cn">${esc(c.name)}</span>
+              <code>${esc(c.detail)}</code>
+            </li>`
+            )
+            .join("")}
+        </ul>
+      </div>`
+    )
+    .join("");
+}
+
+document.querySelectorAll(".scn-btn").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    if (state.scenarioRunning) return;
+    const name = btn.dataset.scn;
+    const status = $("#scenario-status");
+    const reportBox = $("#scenario-report");
+    state.scenarioRunning = true;
+    document.querySelectorAll(".scn-btn").forEach((b) => (b.disabled = true));
+    status.textContent = "场景运行中…";
+    status.className = "badge running";
+    reportBox.hidden = false;
+    reportBox.innerHTML = `<div class="scn-running">正在运行「${esc(btn.textContent)}」，脚本驱动真实 UDP 链路，约需 3–10 秒；下方表格会实时变化…</div>`;
+    try {
+      const report = await api("/api/scenario", { name });
+      renderScenarioReport(report);
+      status.textContent = report.ok ? "检查全部通过" : "有检查未通过";
+      status.className = "badge " + (report.ok ? "ok" : "fail");
+      await refresh();
+    } catch (err) {
+      reportBox.innerHTML = `<div class="scn-error">场景运行失败：${esc(err.message)}</div>`;
+      status.textContent = "运行失败";
+      status.className = "badge fail";
+    } finally {
+      state.scenarioRunning = false;
+      document.querySelectorAll(".scn-btn").forEach((b) => (b.disabled = false));
+    }
+  });
 });
 
 refresh();

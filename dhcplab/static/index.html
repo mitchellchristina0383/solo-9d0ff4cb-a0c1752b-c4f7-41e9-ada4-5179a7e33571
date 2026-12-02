@@ -40,6 +40,10 @@
           <span>MAC 地址</span>
           <input name="mac" type="text" value="02:00:00:00:00:01" autocomplete="off" maxlength="17">
         </label>
+        <label class="field">
+          <span>请求地址 (option 50，可选)</span>
+          <input name="requested_ip" type="text" placeholder="如 10.0.1.11" autocomplete="off" maxlength="15">
+        </label>
         <label class="field narrow">
           <span>超时 (ms)</span>
           <input name="timeout_ms" type="number" min="100" max="20000" step="100" value="1500">
@@ -70,7 +74,8 @@
   <section class="panel topo">
     <h2>拓扑</h2>
     <div id="topology" class="topology"></div>
-    <p class="hint">同号请求会分别从两网终端进入各自中转，应答只回到原网。切换上游只影响之后发出的 DISCOVER。</p>
+    <p class="hint">同号请求会分别从两网终端进入各自中转，应答只回到原网。切换上游只影响之后发出的 DISCOVER；
+      LAN1 的 A/B 地址池在 <code>10.0.1.11</code> 有交集，两上游对 LAN1 共用下方占址记录，换机不会把同一地址发给两个客户端。</p>
   </section>
 
   <section class="panel routes">
@@ -83,10 +88,35 @@
     </table>
     <div class="legend">
       <span><i class="dot dot-ok"></i>已应答</span>
-      <span><i class="dot dot-pending"></i>进行中</span>
+      <span><i class="dot dot-pending"></i>进行中/暂留</span>
       <span><i class="dot dot-timeout"></i>超时</span>
+      <span><i class="dot dot-full"></i>池满未获配</span>
       <span><i class="dot dot-late"></i>迟到丢弃</span>
     </div>
+  </section>
+
+  <section class="panel scenarios">
+    <div class="panel-head">
+      <h2>交集池三大实测场景（一键脚本，真实回环 UDP）</h2>
+      <span id="scenario-status" class="badge">就绪</span>
+    </div>
+    <div class="scenario-actions">
+      <button type="button" class="scn-btn" data-scn="contention">① 两笔请求争最后一个地址</button>
+      <button type="button" class="scn-btn" data-scn="roam">② 切换后跨端沿用原址</button>
+      <button type="button" class="scn-btn" data-scn="timeout">③ OFFER 前超时·暂留腾回</button>
+      <button type="button" class="scn-btn primary" data-scn="all">依次运行全部</button>
+    </div>
+    <div id="scenario-report" class="scenario-report" hidden></div>
+    <p class="hint">脚本经 <code>/api/reset</code>、<code>/api/delay</code>、<code>/api/request</code>、<code>/api/switch</code>
+      驱动与手工操作完全相同的链路；运行期间下方事务表、地址池面板与事件流每 700ms 刷新。</p>
+  </section>
+
+  <section class="panel pools">
+    <div class="panel-head">
+      <h2>地址池与本网共用占址记录</h2>
+      <span class="hint">同一网络的新旧上游共用一份占址记录 · 已发出 OFFER 的地址保留到重置 · <b class="shared-legend">∩</b> 为两池交集</span>
+    </div>
+    <div id="pools-panel" class="pools-grid"></div>
   </section>
 
   <section class="panel transactions">
